@@ -104,7 +104,7 @@ function team(title, rows, total) {
       ? h("table", {},
         h("thead", {}, h("tr", {}, ["name", "credits", "P&L", "markets"].map((c) => h("th", {}, c)))),
         h("tbody", {}, rows.map((t) => h("tr", {},
-          h("td", {}, t.name), h("td", {}, fmtCredits(t.bankroll)),
+          h("td", { class: t.retired_at ? "muted" : "" }, t.retired_at ? `💀 ${t.name}` : t.name), h("td", {}, fmtCredits(t.bankroll)),
           h("td", { class: t.pnl > 0 ? "right" : t.pnl < 0 ? "wrong" : "" }, fmtSigned(t.pnl)), h("td", {}, String(t.markets_traded))))))
       : h("p", { class: "muted" }, "Nobody yet: scan the QR code."));
 }

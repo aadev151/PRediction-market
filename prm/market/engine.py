@@ -37,7 +37,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.orm.exc import StaleDataError
 
 from prm.config import ConfigError, ServerConfig, TargetGateOverrides, TraderSpec
-from prm.market import lmsr
+from prm.market import evolution, lmsr
 from prm.market.state import IllegalAction, IllegalTransition, require_action, transition
 from prm.models import Belief, Event, Market, Position, Repo, Trade, Trader, utcnow
 from prm.types import (
@@ -133,7 +133,19 @@ class MarketEngine:
             self._agents(s, repo.id)
             return repo.id
 
+    def roster(self, repo_id: int) -> list[TraderSpec]:
+        """Who trades in this repo right now: for each configured trader the living member of its lineage
+        (itself until it is retired), in config order. A lineage that died out is skipped."""
+        with self._sf.begin() as s:
+            living = {evolution.lineage(t): t for t in self._agents(s, repo_id).values() if not t.retired_at}
+            return [
+                evolution.spec_for(spec, living[spec.name])
+                for spec in self.cfg.traders
+                if spec.name in living
+            ]
+
     def _agents(self, s: Session, repo_id: int) -> dict[str, Trader]:
+        """Every agent of the repo by name, dead ones included; creates configured traders that are new."""
         rows = s.scalars(select(Trader).where(Trader.repo_id == repo_id, Trader.kind == "agent"))
         agents = {t.name: t for t in rows}
         for spec in self.cfg.traders:
@@ -306,9 +318,11 @@ class MarketEngine:
         Returns every belief, in order.
         """
         with self._sf.begin() as s:
-            self._move(s, self._market(s, market_id), State.TRADING)
+            m = self._market(s, market_id)
+            repo_id = m.repo_id
+            self._move(s, m, State.TRADING)
         with self._fail_closed(market_id, "run_agents"):
-            specs = list(self.cfg.traders)
+            specs = self.roster(repo_id)
             beliefs = list(await asyncio.gather(*(self._safe_belief(sp, bundle) for sp in specs)))
             every = list(beliefs)
             if not self._trading_phase(market_id, specs, beliefs, 0):
@@ -413,13 +427,16 @@ class MarketEngine:
             # beliefs in a phase run in parallel and phases run in sequence: wall time = sum of phase maxima
             m.latency_ms += max((br.latency_ms for br in beliefs), default=0)
             active = [(agents[sp.name], br.p_yes) for sp, br in zip(specs, beliefs, strict=True)
-                      if br.p_yes is not None and math.isfinite(br.p_yes)]  # fmt: skip
+                      if br.p_yes is not None and math.isfinite(br.p_yes)
+                      and not agents[sp.name].retired_at]  # fmt: skip
             if len(active) >= self.cfg.market.min_traders:
                 require_action(m, "agent_trade")
+                turn = self.cfg.market.turn_fraction
                 for r in range(1, self.cfg.market.rounds + 1):
                     for trader, p_yes in self._rng.sample(active, k=len(active)):
                         belief = min(max(p_yes, BELIEF_MIN), BELIEF_MAX)
-                        self._trade(s, m, trader, belief, math.inf, r, escalation)
+                        budget = math.inf if turn >= 1 else turn * self._position(s, m, trader).cap
+                        self._trade(s, m, trader, belief, budget, r, escalation)
             return len(active)
 
     def open_human_window(self, market_id: int) -> None:
@@ -517,8 +534,9 @@ class MarketEngine:
 
     @staticmethod
     def _pays_out(m: Market) -> bool:
-        """Only merged markets settle on the outcome; judge (demo) markets are a game and always do."""
-        return m.gate_state == "success" or m.source == "demo"
+        """Only merged markets settle on the outcome; judge (demo) markets are a game and always do. A PR
+        somebody merged despite a red gate (``merge_sha`` is set) has an outcome too, so its traders pay."""
+        return m.gate_state == "success" or m.merge_sha is not None or m.source == "demo"
 
     def _settle_once(self, market_id: int, result: SettlementResult) -> dict[str, float]:
         with self._sf.begin() as s:
@@ -547,6 +565,9 @@ class MarketEngine:
                     s.get_one(Trader, pos.trader_id).bankroll += pos.payout
                 m.resolution = PAID
                 self._move(s, m, State.SETTLED)
+                if self.cfg.evolution.enabled:
+                    s.flush()  # the equity query below must see these payouts
+                    evolution.retire_broke(s, m, self.cfg, self._clock())
                 return self._payouts(s, m)
         self.void(market_id, "settlement infrastructure error")
         return {}
@@ -564,6 +585,23 @@ class MarketEngine:
         for pos in s.scalars(select(Position).where(Position.market_id == m.id)):
             s.get_one(Trader, pos.trader_id).bankroll += pos.spent
             pos.payout = pos.spent
+
+    def release(self, market_id: int, reason: str) -> bool:
+        """GATED -> VOID "refunded", keeping the gate: the PR will never merge (closed, or replaced by a new
+        push), so there is no outcome and every stake goes back. False if the market isn't an unmerged GATED
+        one (already settled, voided or merged)."""
+
+        def once() -> bool:
+            with self._sf.begin() as s:
+                m = self._market(s, market_id)
+                if State(m.state) != State.GATED or m.merge_sha is not None:
+                    return False
+                self._refund(s, m)
+                m.resolution = REFUNDED
+                self._move(s, m, State.VOID, f"refunded: {reason}")
+                return True
+
+        return self._retry_stale(once)
 
     def void(self, market_id: int, reason: str) -> None:
         """Any non-terminal state -> VOID; refund every position's ``spent`` once; gate = failure ("market

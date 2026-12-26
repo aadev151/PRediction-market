@@ -1,0 +1,19 @@
+# FIXTURE: a harder target than the notes service. Several modules that depend on each other's contracts, so a PR
+# can be fine where it is made and wrong somewhere else.
+
+[target]
+name = "ledger-target"
+holdouts_path = "../ledger-target-holdouts"
+spec = "docs/SPEC.md"
+
+[settle]
+driver = "local"
+setup = ""
+command = "python -m pytest {holdouts} -q -p no:cacheprovider --junitxml={junit}"
+timeout_s = 60
+env = { PYTHONPATH = "{head}" }
+
+[context]
+test_globs = ["tests/**", "**/test_*.py"]
+sensitive_globs = ["**/access*"]
+source_globs = ["**/*.py"]

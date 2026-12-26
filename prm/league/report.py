@@ -193,10 +193,15 @@ def confusion(records: Sequence[MarketRecord]) -> dict[str, dict[str, int]]:
     return out
 
 
-def bankrolls(records: Sequence[MarketRecord]) -> dict[str, list[float]]:
-    """Each trader's bankroll after each market, in replay order (an aggregate series)."""
+def _r2(x: float | None) -> float | None:
+    return None if x is None else round(x, 2)
+
+
+def bankrolls(records: Sequence[MarketRecord]) -> dict[str, list[float | None]]:
+    """Each trader's bankroll after each market, in replay order (an aggregate series). None before a
+    respawned trader exists."""
     names = sorted({name for r in records for name in r.bankrolls})
-    return {name: [round(r.bankrolls.get(name, 0.0), 2) for r in records] for name in names}
+    return {name: [_r2(r.bankrolls.get(name)) for r in records] for name in names}
 
 
 def build_report(

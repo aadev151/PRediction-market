@@ -51,7 +51,7 @@ class EngineProvider:
         """Exactly the engine's ``BeliefProvider.get_belief`` (DECISIONS #39). Round 1: ``get_belief(spec,
         bundle)``. Escalation round: ``get_belief(spec, bundle, escalation=EscalationContext(...))``."""
         try:
-            ctx = build_context(spec.name, bundle, self._evidence(bundle), escalation)
+            ctx = build_context(spec.role, bundle, self._evidence(bundle), escalation, spec)
         except Exception as exc:  # fail closed: this trader abstains
             return abstain(spec.name, spec.model, f"context error: {type(exc).__name__}")
         try:

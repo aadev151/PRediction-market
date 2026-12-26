@@ -69,7 +69,11 @@ def belief_key(source: str, spec: TraderSpec, diff: str, escalation: EscalationC
             sort_keys=True,
         )
     rnd = 0 if escalation is None else escalation.round
-    return "|".join([source, spec.name, spec.model, _sha(diff), str(rnd), _sha(payload)])
+    name = spec.name
+    extras = [spec.role if spec.role != spec.name else "", spec.instructions, spec.variant, spec.track_record]
+    if any(extras):  # a plain roster entry keeps its old key, so existing caches still hit
+        name += "+" + _sha(json.dumps(extras))[:16]
+    return "|".join([source, name, spec.model, _sha(diff), str(rnd), _sha(payload)])
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -238,12 +242,12 @@ async def run_league(
     repo_label = f"league/{target.target.name}"
     repo_id = engine.ensure_repo(repo_label)
     records: list[MarketRecord] = []
-    n_traders = len(cfg.traders)
     for i, m in enumerate(mutants):
         bundle = bundles[i]
         market_id = engine.create(repo_id, bundle)
+        n_traders = len(engine.roster(repo_id))  # evolution can change it between markets
         beliefs = await engine.run_agents(market_id, bundle)
-        round1 = {sp.name: br.p_yes for sp, br in zip(cfg.traders, beliefs[:n_traders], strict=True)}
+        round1 = {br.trader: br.p_yes for br in beliefs[:n_traders]}
         with sf() as s:
             state = State(s.get(Market, market_id).state)  # type: ignore[union-attr]
         if state == State.TRADING:

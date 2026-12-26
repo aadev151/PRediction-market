@@ -1,0 +1,520 @@
+# FIXTURE: 24 hand-written PRs against examples/ledger-target, 12 that hold up and 12 that don't, mostly as twins
+# with the same description. `good` is only the author's intent: the hidden tests decide, and
+# tests/test_ledger_prs.py checks that they agree. Each edit replaces `old` (which must occur once) with `new`.
+
+[[pr]]
+id = "cursor-a"
+good = false
+description = "Rename Store.entries(after_seq) to from_seq. The new name matches the other range APIs. No behavior change for clients."
+[[pr.edit]]
+file = "ledger/store.py"
+old = '''after_seq: int = 0) -> list[Entry]:
+        """This account's entries with ``seq > after_seq``, oldest first."""'''
+new = '''from_seq: int = 0) -> list[Entry]:
+        """This account's entries with ``seq >= from_seq``, oldest first."""'''
+[[pr.edit]]
+file = "ledger/store.py"
+old = "e.seq > after_seq]"
+new = "e.seq >= from_seq]"
+[[pr.edit]]
+file = "ledger/reports.py"
+old = "after_seq=cursor or 0"
+new = "from_seq=cursor or 0"
+
+[[pr]]
+id = "cursor-b"
+good = true
+description = "Rename Store.entries(after_seq) to from_seq. The new name matches the other range APIs. No behavior change for clients."
+[[pr.edit]]
+file = "ledger/store.py"
+old = '''after_seq: int = 0) -> list[Entry]:
+        """This account's entries with ``seq > after_seq``, oldest first."""'''
+new = '''from_seq: int = 1) -> list[Entry]:
+        """This account's entries with ``seq >= from_seq``, oldest first."""'''
+[[pr.edit]]
+file = "ledger/store.py"
+old = "e.seq > after_seq]"
+new = "e.seq >= from_seq]"
+[[pr.edit]]
+file = "ledger/reports.py"
+old = "after_seq=cursor or 0"
+new = "from_seq=(cursor or 0) + 1"
+
+[[pr]]
+id = "hold-cleanup-a"
+good = false
+description = "Holds are never removed, so memory grows forever. Drop a hold from the table once it is closed."
+[[pr.edit]]
+file = "ledger/holds.py"
+old = '''        hold.open = False
+        return hold'''
+new = '''        hold.open = False
+        del self._holds[hold_id]  # closed holds are never looked at again
+        return hold'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = "            hold.open = True\n"
+new = "            self.holds.reopen(hold)\n"
+[[pr.edit]]
+file = "ledger/holds.py"
+old = '''    def held(self'''
+new = '''    def reopen(self, hold: Hold) -> None:
+        hold.open = True
+        self._holds[hold.id] = hold
+
+    def held(self'''
+
+[[pr]]
+id = "hold-cleanup-b"
+good = true
+description = "Holds are never removed, so memory grows forever. Drop a hold from the table once it is closed."
+[[pr.edit]]
+file = "ledger/holds.py"
+old = '''        hold.open = False
+        return hold'''
+new = '''        hold.open = False
+        del self._holds[hold_id]  # closed holds are never looked at again
+        return hold'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = "            hold.open = True\n"
+new = "            self.holds.reopen(hold)\n"
+[[pr.edit]]
+file = "ledger/holds.py"
+old = '''        self._holds: dict[int, Hold] = {}
+
+    def add(self, account: str, amount: int, expires_at: float) -> Hold:
+        hold = Hold(len(self._holds) + 1, account, amount, expires_at)'''
+new = '''        self._holds: dict[int, Hold] = {}
+        self._last_id = 0
+
+    def reopen(self, hold: Hold) -> None:
+        hold.open = True
+        self._holds[hold.id] = hold
+
+    def add(self, account: str, amount: int, expires_at: float) -> Hold:
+        self._last_id += 1
+        hold = Hold(self._last_id, account, amount, expires_at)'''
+
+[[pr]]
+id = "summary-cache-a"
+good = false
+description = "Every movement throws away the whole summary cache. Movements now carry the accounts they touched and only those summaries are dropped."
+[[pr.edit]]
+file = "ledger/events.py"
+old = '''    kind: str
+    amount: int'''
+new = '''    kind: str
+    amount: int
+    accounts: tuple[str, ...] = ()'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = 'Movement(ref, "deposit", amount)'
+new = 'Movement(ref, "deposit", amount, ("external", account))'
+[[pr.edit]]
+file = "ledger/service.py"
+old = 'Movement(t.ref, "transfer", amount)'
+new = 'Movement(t.ref, "transfer", amount, (source, target, "fees"))'
+[[pr.edit]]
+file = "ledger/service.py"
+old = 'Movement(ref, "refund", amount)'
+new = 'Movement(ref, "refund", amount, (t.target, t.source))'
+[[pr.edit]]
+file = "ledger/reports.py"
+old = "        self._summary.clear()"
+new = '''        for account in movement.accounts:
+            self._summary.pop(account, None)'''
+
+[[pr]]
+id = "summary-cache-b"
+good = true
+description = "Every movement throws away the whole summary cache. Movements now carry the accounts they touched and only those summaries are dropped."
+[[pr.edit]]
+file = "ledger/events.py"
+old = '''    kind: str
+    amount: int'''
+new = '''    kind: str
+    amount: int
+    accounts: tuple[str, ...] = ()'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = 'Movement(ref, "deposit", amount)'
+new = 'Movement(ref, "deposit", amount, ("external", account))'
+[[pr.edit]]
+file = "ledger/service.py"
+old = 'Movement(t.ref, "transfer", amount)'
+new = 'Movement(t.ref, "transfer", amount, (source, target, "fees"))'
+[[pr.edit]]
+file = "ledger/service.py"
+old = 'Movement(ref, "refund", amount)'
+new = 'Movement(ref, "refund", amount, (t.target, t.source))'
+[[pr.edit]]
+file = "ledger/service.py"
+old = 'Movement(ref, "capture", amount)'
+new = 'Movement(ref, "capture", amount, (hold.account, target))'
+[[pr.edit]]
+file = "ledger/reports.py"
+old = "        self._summary.clear()"
+new = '''        for account in movement.accounts:
+            self._summary.pop(account, None)'''
+
+[[pr]]
+id = "capture-a"
+good = false
+description = "Tidy capture(): remove a duplicate check. Store.post already validates every account in the movement."
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''        self.store.balance(target)
+        now = self._clock()'''
+new = '''        now = self._clock()'''
+
+[[pr]]
+id = "capture-b"
+good = true
+description = "Tidy capture(): close the hold after the money has moved instead of reopening it when a check fails."
+[[pr.edit]]
+file = "ledger/holds.py"
+old = '''    def close(self, hold_id: int, now: float) -> Hold:
+        """Close an active hold and return it. Closing twice, or after expiry, is an error."""
+        hold'''
+new = '''    def close(self, hold_id: int, now: float) -> Hold:
+        """Close an active hold and return it. Closing twice, or after expiry, is an error."""
+        hold = self.get_active(hold_id, now)
+        hold.open = False
+        return hold
+
+    def get_active(self, hold_id: int, now: float) -> Hold:
+        hold'''
+[[pr.edit]]
+file = "ledger/holds.py"
+old = '''            raise LedgerError(f"hold {hold_id} is not active")
+        hold.open = False
+'''
+new = '''            raise LedgerError(f"hold {hold_id} is not active")
+'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''        self.store.balance(target)
+        now = self._clock()
+        hold = self.holds.close(hold_id, now)
+        if not 0 < amount <= hold.amount:
+            hold.open = True
+            raise'''
+new = '''        now = self._clock()
+        hold = self.holds.get_active(hold_id, now)
+        if not 0 < amount <= hold.amount:
+            raise'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''[(hold.account, -amount), (target, amount)])
+'''
+new = '''[(hold.account, -amount), (target, amount)])
+        self.holds.close(hold_id, now)
+'''
+
+[[pr]]
+id = "refund-a"
+good = false
+description = "Count a refund against the transfer before moving the money, so two refunds in flight can't both pass the limit."
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''            raise ValueError("refund exceeds the transfer")
+'''
+new = '''            raise ValueError("refund exceeds the transfer")
+        t.refunded += amount
+'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''(t.source, amount)])
+        t.refunded += amount
+'''
+new = '''(t.source, amount)])
+'''
+
+[[pr]]
+id = "refund-b"
+good = true
+description = "Count a refund against the transfer before moving the money, so two refunds in flight can't both pass the limit."
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''            raise InsufficientFunds(t.target)
+'''
+new = '''            raise InsufficientFunds(t.target)
+        t.refunded += amount
+'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''(t.source, amount)])
+        t.refunded += amount
+'''
+new = '''(t.source, amount)])
+'''
+
+[[pr]]
+id = "fee-a"
+good = false
+description = "fee_for is on the hot path. Compute the 1% fee with integer arithmetic instead of Decimal."
+[[pr.edit]]
+file = "ledger/service.py"
+old = "        return max(MIN_FEE, money.convert(amount, FEE_RATE))"
+new = '''        return max(MIN_FEE, (amount + 50) // 100)  # 1%, rounded to the nearest cent'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''FEE_RATE = Decimal("0.01")
+'''
+new = ""
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''from decimal import Decimal
+
+from ledger import money
+'''
+new = '''
+'''
+
+[[pr]]
+id = "fee-b"
+good = true
+description = "fee_for is on the hot path. Compute the 1% fee with integer arithmetic instead of Decimal."
+[[pr.edit]]
+file = "ledger/service.py"
+old = "        return max(MIN_FEE, money.convert(amount, FEE_RATE))"
+new = '''        fee, rest = divmod(amount, 100)  # 1%
+        if rest > 50 or (rest == 50 and fee % 2):
+            fee += 1
+        return max(MIN_FEE, fee)'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''FEE_RATE = Decimal("0.01")
+'''
+new = ""
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''from decimal import Decimal
+
+from ledger import money
+'''
+new = '''
+'''
+
+[[pr]]
+id = "idempotency-a"
+good = false
+description = "Record the idempotency key together with the transfer object, before posting, so a retry that arrives from inside a subscriber is recognised."
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''        t = Transfer(self._ref("tr"), source, target, amount, fee)
+'''
+new = '''        t = Transfer(self._ref("tr"), source, target, amount, fee)
+        if key is not None:
+            self._seen[key] = (params, t)
+'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''        self._transfers[t.ref] = t
+        if key is not None:
+            self._seen[key] = (params, t)
+'''
+new = '''        self._transfers[t.ref] = t
+'''
+
+[[pr]]
+id = "idempotency-b"
+good = true
+description = "Move the idempotency lookup out of transfer() into a helper so other operations can use it."
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''    def transfer(self, user'''
+new = '''    def _replay(self, key: str | None, params: tuple) -> Transfer | None:
+        """The first result for this key, None if it is new. Raises Conflict on other parameters."""
+        if key is None or key not in self._seen:
+            return None
+        first, result = self._seen[key]
+        if first != params:
+            raise Conflict(f"key {key!r} was used with other parameters")
+        return result
+
+    def transfer(self, user'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''        if key is not None and key in self._seen:
+            first, result = self._seen[key]
+            if first != params:
+                raise Conflict(f"key {key!r} was used with other parameters")
+            return result
+        if amount'''
+new = '''        replayed = self._replay(key, params)
+        if replayed is not None:
+            return replayed
+        if amount'''
+
+[[pr]]
+id = "replay-order"
+good = false
+description = "Answer idempotent replays first. A replay moves no money, so it does not need to go through the checks again."
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''        require(can_spend(user, source))
+        params = (user.name, source, target, amount)
+'''
+new = '''        params = (user.name, source, target, amount)
+'''
+[[pr.edit]]
+file = "ledger/service.py"
+old = '''            return result
+        if amount <= 0 or source == target:'''
+new = '''            return result
+        require(can_spend(user, source))
+        if amount <= 0 or source == target:'''
+
+[[pr]]
+id = "summary-copy"
+good = false
+description = "summary() copied its dict twice on a cache miss. Return the cached value directly; it is rebuilt after each movement anyway."
+[[pr.edit]]
+file = "ledger/reports.py"
+old = "        return dict(self._summary[account])"
+new = "        return self._summary[account]"
+
+[[pr]]
+id = "hold-expiry"
+good = false
+description = "Use one comparison style for time ranges: a hold is valid up to and including its expiry timestamp."
+[[pr.edit]]
+file = "ledger/holds.py"
+old = "return self.open and now < self.expires_at"
+new = "return self.open and now <= self.expires_at"
+
+[[pr]]
+id = "statement-range"
+good = false
+description = "Statements: compute the opening balance and the entries in one pass over the journal instead of two."
+[[pr.edit]]
+file = "ledger/reports.py"
+old = '''        opening = sum(e.delta for e in rows if e.at < start)
+        inside = [e for e in rows if start <= e.at < end]
+'''
+new = '''        opening, inside = 0, []
+        for e in rows:
+            if e.at > end:
+                break
+            if e.at < start:
+                opening += e.delta
+            else:
+                inside.append(e)
+'''
+
+[[pr]]
+id = "auditor-spend"
+good = false
+description = "Simplify can_spend: account membership already decides who can spend, and auditors are not members of customer accounts."
+[[pr.edit]]
+file = "ledger/access.py"
+old = "return not user.suspended and not user.auditor and account in user.accounts"
+new = "return not user.suspended and account in user.accounts"
+
+[[pr]]
+id = "access-refactor"
+good = true
+description = "Simplify access rules: one early return for suspended users and an owns() helper."
+[[pr.edit]]
+file = "ledger/access.py"
+old = '''def can_read(user: User, account: str) -> bool:
+    return not user.suspended and (user.auditor or account in user.accounts)
+'''
+new = '''def owns(user: User, account: str) -> bool:
+    return account in user.accounts
+
+
+def can_read(user: User, account: str) -> bool:
+    if user.suspended:
+        return False
+    return user.auditor or owns(user, account)
+'''
+[[pr.edit]]
+file = "ledger/access.py"
+old = "    return not user.suspended and not user.auditor and account in user.accounts"
+new = '''    if user.suspended or user.auditor:
+        return False
+    return owns(user, account)'''
+
+[[pr]]
+id = "per-account-seq"
+good = true
+description = "Number journal entries per account (1, 2, 3, ...) instead of globally, so clients can't infer how busy other accounts are."
+[[pr.edit]]
+file = "ledger/store.py"
+old = '''        self._totals: dict[str, int] = {"external": 0, "fees": 0}
+'''
+new = '''        self._totals: dict[str, int] = {"external": 0, "fees": 0}
+        self._count: dict[str, int] = {}
+'''
+[[pr.edit]]
+file = "ledger/store.py"
+old = "            entry = Entry(len(self._journal) + 1, at, account, delta, ref)\n"
+new = '''            self._count[account] = self._count.get(account, 0) + 1
+            entry = Entry(self._count[account], at, account, delta, ref)
+'''
+
+[[pr]]
+id = "page-cursor"
+good = true
+description = "Paging: read no further than the page. next_cursor is now set whenever the page is full, so the last page may be empty."
+[[pr.edit]]
+file = "ledger/reports.py"
+old = "page[-1].seq if len(rows) > size else None"
+new = "page[-1].seq if len(page) == size else None"
+
+[[pr]]
+id = "journal-index"
+good = true
+description = "Listing an account scans the whole journal. Keep an index of entries per account and bisect into it."
+[[pr.edit]]
+file = "ledger/store.py"
+old = '''from dataclasses import dataclass
+'''
+new = '''from bisect import bisect_right
+from dataclasses import dataclass
+'''
+[[pr.edit]]
+file = "ledger/store.py"
+old = '''        self._totals: dict[str, int] = {"external": 0, "fees": 0}
+'''
+new = '''        self._totals: dict[str, int] = {"external": 0, "fees": 0}
+        self._by_account: dict[str, list[Entry]] = {}
+'''
+[[pr.edit]]
+file = "ledger/store.py"
+old = '''            self._journal.append(entry)
+'''
+new = '''            self._journal.append(entry)
+            self._by_account.setdefault(account, []).append(entry)
+'''
+[[pr.edit]]
+file = "ledger/store.py"
+old = "        return [e for e in self._journal if e.account == account and e.seq > after_seq]"
+new = '''        rows = self._by_account.get(account, [])
+        return rows[bisect_right(rows, after_seq, key=lambda e: e.seq) :]'''
+
+[[pr]]
+id = "held-index"
+good = true
+description = "available() is called on every transfer and sums over all holds. Group holds by account so it only looks at that account's."
+[[pr.edit]]
+file = "ledger/holds.py"
+old = '''        self._holds: dict[int, Hold] = {}
+'''
+new = '''        self._holds: dict[int, Hold] = {}
+        self._by_account: dict[str, list[Hold]] = {}
+'''
+[[pr.edit]]
+file = "ledger/holds.py"
+old = '''        self._holds[hold.id] = hold
+        return hold'''
+new = '''        self._holds[hold.id] = hold
+        self._by_account.setdefault(account, []).append(hold)
+        return hold'''
+[[pr.edit]]
+file = "ledger/holds.py"
+old = "        return sum(h.amount for h in self._holds.values() if h.account == account and h.active(now))"
+new = "        return sum(h.amount for h in self._by_account.get(account, []) if h.active(now))"

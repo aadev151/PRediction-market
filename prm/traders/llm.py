@@ -144,4 +144,4 @@ async def smoke(cfg: ServerConfig, provider: LLMProvider | None = None) -> list[
     seen: dict[str, TraderSpec] = {}
     for spec in cfg.traders:
         seen.setdefault(spec.model, spec)
-    return [await provider.belief(spec, smoke_context(spec.name)) for spec in seen.values()]
+    return [await provider.belief(spec, smoke_context(spec.role)) for spec in seen.values()]

@@ -53,8 +53,10 @@ from prm.db import init_db, make_engine, make_session_factory
 from prm.demo import DemoConflict, DemoUnavailable, JudgeDemo
 from prm.github.client import GitHubClient
 from prm.github.webhook import (
+    CloseEvent,
     Deduper,
     MergeEvent,
+    classify_close_event,
     classify_merge_event,
     classify_pr_event,
     valid_repo_name,
@@ -283,7 +285,7 @@ _TRADE_FIELDS = (
     "id", "side", "shares", "cost", "price_before", "price_after", "escalation", "round", "created_at",
 )  # fmt: skip
 _EVENT_FIELDS = ("from_state", "to_state", "actor", "detail", "created_at")
-_TRADER_FIELDS = ("name", "kind", "model", "bankroll")
+_TRADER_FIELDS = ("name", "kind", "model", "bankroll", "generation", "variant", "retired_at")
 
 
 def _pick(row: object, fields: tuple[str, ...]) -> dict[str, Any]:
@@ -395,7 +397,23 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         init_db(db_engine)
-        yield
+        poller = asyncio.create_task(poll_settlements()) if env.settle_poll_s > 0 else None
+        try:
+            yield
+        finally:
+            if poller is not None:
+                poller.cancel()
+                await asyncio.gather(poller, return_exceptions=True)
+
+    async def poll_settlements() -> None:
+        """Settle merged markets on their own: NO as soon as a revert or fix lands, YES once the window ends."""
+        await asyncio.sleep(min(60.0, env.settle_poll_s))  # let a restarting server come up first
+        while True:
+            try:
+                await settle_due(datetime.now(UTC))
+            except Exception as exc:  # the next tick tries again
+                log.error("settlement poll failed (%s)", type(exc).__name__)
+            await asyncio.sleep(env.settle_poll_s)
 
     app = FastAPI(
         title="PRediction Market", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None
@@ -440,6 +458,24 @@ def create_app(
             log.info("merge recorded for market %s", m.id)
             return m.id
 
+    def release_unmerged(repo: str, pr_number: int, reason: str, keep_sha: str | None = None) -> list[int]:
+        """Refund this PR's gated markets that no merge will ever settle. Stakes must not stay locked: they
+        count as spent, so a trader would slowly go broke on PRs that were rightly blocked."""
+        with sf() as s:
+            q = (
+                select(Market.id)
+                .join(Repo, Repo.id == Market.repo_id)
+                .where(
+                    func.lower(Repo.full_name) == repo.lower(), Market.source == "github",
+                    Market.pr_number == pr_number, Market.state == State.GATED.value,
+                    Market.merge_sha.is_(None),
+                )
+            )  # fmt: skip
+            if keep_sha is not None:
+                q = q.where(Market.head_sha != keep_sha)
+            ids = list(s.scalars(q.order_by(Market.id)))
+        return [i for i in ids if engine.release(i, reason)]
+
     @app.post("/api/hooks/github", status_code=202, dependencies=[GITHUB_HMAC])
     async def github_webhook(request: Request, background: BackgroundTasks) -> JSONResponse:
         event = request.headers.get("x-github-event", "")
@@ -449,9 +485,18 @@ def create_app(
             payload = json.loads(await request.body())
         except ValueError as exc:
             raise HTTPException(400, "webhook body must be JSON (content_type=json)") from exc
+        closed = classify_close_event(event, payload)
+        if isinstance(closed, CloseEvent):
+            released = await run_in_threadpool(release_unmerged, closed.repo, closed.pr_number, "PR closed")
+            if not released:
+                return JSONResponse({"ignored": "closed without merging"}, status_code=202)
+            return JSONResponse({"released": {"market_ids": released}}, status_code=202)
         merge = classify_merge_event(event, payload)
         if isinstance(merge, MergeEvent):
             recorded = await run_in_threadpool(record_merge, merge)
+            await run_in_threadpool(
+                release_unmerged, merge.repo, merge.pr_number, "PR merged at another commit"
+            )
             if recorded is None:
                 return JSONResponse({"ignored": "no gated market for this merge"}, status_code=202)
             return JSONResponse({"merge_recorded": {"market_id": recorded}}, status_code=202)
@@ -463,6 +508,9 @@ def create_app(
             return JSONResponse({"ignored": "repo not registered"}, status_code=202)
         if not deduper.first_time(repo, result.pr_number, result.head_sha):
             return JSONResponse({"ignored": "duplicate delivery"}, status_code=202)
+        await run_in_threadpool(
+            release_unmerged, repo, result.pr_number, "superseded by a new push", result.head_sha
+        )
         background.add_task(run_market_safely, repo, result.pr_number, result.head_sha)
         log.info("scheduled market for %s#%s at %s", repo, result.pr_number, result.head_sha[:12])
         scheduled = {"repo": repo, "pr_number": result.pr_number, "head_sha": result.head_sha}
@@ -773,21 +821,15 @@ def create_app(
 
     # ------------------------------------------------------------------- post-merge settlement (demo)
 
-    @app.post("/api/markets/{market_id}/fast-forward", dependencies=[ADMIN])
-    async def fast_forward(market_id: int) -> dict[str, Any]:
-        """Settle a merged GitHub market as of the end of its post-merge window (the demo's "fast-forward
-        14 days"): the real oracle on the real repo, so a revert or fix pushed after the merge settles NO."""
+    async def settle_merged_market(market_id: int, now: datetime | None) -> dict[str, Any] | None:
+        """Judge one merged, GATED GitHub market with the real oracle on the real repo and post the final
+        status. ``now=None`` means the end of its window (the demo's fast-forward). None: still pending."""
         with sf() as s:
-            row = s.execute(
+            m, repo = s.execute(
                 select(Market, Repo.full_name)
                 .join(Repo, Repo.id == Market.repo_id)
                 .where(Market.id == market_id)
-            ).first()
-            if row is None:
-                raise HTTPException(404, "market not found")
-            m, repo = row
-            if m.source != "github" or State(m.state) != State.GATED or m.merge_sha is None:
-                raise HTTPException(409, "only a merged, gated GitHub market can be fast-forwarded")
+            ).one()
             merged_at = m.merged_at if m.merged_at.tzinfo else m.merged_at.replace(tzinfo=UTC)
             merge_sha, branch, base_sha, head_sha = m.merge_sha, m.merge_branch, m.base_sha, m.head_sha
         window_days = DEFAULT_WINDOW_DAYS
@@ -800,13 +842,16 @@ def create_app(
             log.warning(
                 "market %s: base config unreadable (%s); using %d days", market_id, reason, window_days
             )
-        merged = MergedPR(merge_sha, merged_at)
-        now = window_end(merged_at, window_days)
+        polling = now is not None
         result = await asyncio.to_thread(
-            settle_fn, repo, merged, now=now, branch=branch, cache_dir=env.cache_dir, window_days=window_days
-        )
+            settle_fn, repo, MergedPR(merge_sha, merged_at), now=now or window_end(merged_at, window_days),
+            branch=branch, cache_dir=env.cache_dir, window_days=window_days,
+        )  # fmt: skip
         if result is None:
-            raise HTTPException(409, "the post-merge window is still open")
+            return None
+        if result.error and polling:  # a git hiccup must not VOID a market: the next poll asks again
+            log.warning("market %s: post-merge check failed; will retry", market_id)
+            return None
         engine.settle(market_id, result)  # an infra error VOIDs (refund), never pays out
         description = engine.status_description(market_id)
         with sf() as s:
@@ -820,6 +865,46 @@ def create_app(
         except Exception as exc:  # the market is settled either way; the status is a courtesy update
             log.error("market %s: final status not posted (%s)", market_id, type(exc).__name__)
         return {**out, "status_description": description, "window_days": window_days}
+
+    async def settle_due(now: datetime) -> list[int]:
+        """Settle every merged market whose outcome is known as of ``now``. One failing market never stops
+        the others. Returns the ids settled."""
+        with sf() as s:
+            ids = list(
+                s.scalars(
+                    select(Market.id)
+                    .where(
+                        Market.source == "github", Market.state == State.GATED.value,
+                        Market.merge_sha.is_not(None),
+                    )
+                    .order_by(Market.merged_at, Market.id)
+                )
+            )  # fmt: skip
+        settled = []
+        for market_id in ids:
+            try:
+                if await settle_merged_market(market_id, now) is not None:
+                    settled.append(market_id)
+            except Exception as exc:
+                log.error("market %s: settlement failed (%s)", market_id, type(exc).__name__)
+        return settled
+
+    app.state.settle_due = settle_due
+
+    @app.post("/api/markets/{market_id}/fast-forward", dependencies=[ADMIN])
+    async def fast_forward(market_id: int) -> dict[str, Any]:
+        """Settle a merged GitHub market as of the end of its post-merge window (the demo's "fast-forward
+        14 days"): the real oracle on the real repo, so a revert or fix pushed after the merge settles NO."""
+        with sf() as s:
+            m = s.get(Market, market_id)
+            if m is None:
+                raise HTTPException(404, "market not found")
+            if m.source != "github" or State(m.state) != State.GATED or m.merge_sha is None:
+                raise HTTPException(409, "only a merged, gated GitHub market can be fast-forwarded")
+        out = await settle_merged_market(market_id, None)
+        if out is None:
+            raise HTTPException(409, "the post-merge window is still open")
+        return out
 
     # P1 remote settlement (POST /api/markets/{id}/settle, HMAC with the settle secret) is not built yet.
 

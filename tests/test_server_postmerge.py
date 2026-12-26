@@ -153,3 +153,89 @@ async def test_an_oracle_infra_error_voids_and_still_reports(monkeypatch, tmp_pa
         assert r.status_code == 200 and r.json()["state"] == "VOID"
         assert market(client.app, mid).resolution == "void"
         assert gh.statuses[0][2] == "failure"
+
+
+# ------------------------------------------------------------------------- settling without a button
+
+
+async def test_due_markets_settle_on_their_own(monkeypatch, tmp_path):
+    gh, oracle = FakeGitHub(), FakeSettle(None)
+    with make_client(monkeypatch, gh, oracle) as client:
+        register(client)
+        mid = await gated_market(client.app, tmp_path)
+        assert await client.app.state.settle_due(MERGED_AT) == [] and oracle.calls == []  # not merged yet
+        deliver(client, merged())
+        assert await client.app.state.settle_due(MERGED_AT) == []  # the oracle says pending
+        assert market(client.app, mid).state == "GATED" and gh.statuses == []
+
+        oracle.result = YES
+        now = MERGED_AT + timedelta(days=3)
+        assert await client.app.state.settle_due(now) == [mid]
+        assert oracle.calls[-1][2]["now"] == now and "settled YES" in gh.statuses[-1][3]
+        assert await client.app.state.settle_due(now) == []
+
+
+async def test_a_failed_poll_retries_instead_of_voiding(monkeypatch, tmp_path):
+    oracle = FakeSettle(SettlementResult.infra_error("git down"))
+    with make_client(monkeypatch, FakeGitHub(), oracle) as client:
+        register(client)
+        mid = await gated_market(client.app, tmp_path)
+        deliver(client, merged())
+        assert await client.app.state.settle_due(MERGED_AT) == []
+        assert market(client.app, mid).state == "GATED"
+        oracle.result = YES
+        assert await client.app.state.settle_due(MERGED_AT) == [mid]
+
+
+async def test_the_server_polls_by_itself(monkeypatch, tmp_path):
+    import time
+
+    oracle = FakeSettle(YES)
+    monkeypatch.setenv("GITHUB_WEBHOOK_SECRET", HOOK_KEY)
+    monkeypatch.setenv("PRM_ADMIN_TOKEN", ADMIN)
+
+    async def no_run(*_a):
+        return None
+
+    env = RuntimeEnv(database_url_override="sqlite://", settle_poll_s=0.05)
+    app = create_app(env, ServerConfig(), run_market=no_run, github=FakeGitHub(), settle_fn=oracle)
+    with TestClient(app) as client:
+        register(client)
+        mid = await gated_market(app, tmp_path)
+        deliver(client, merged())
+        deadline = time.monotonic() + 5
+        while market(app, mid).state != "SETTLED" and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert market(app, mid).state == "SETTLED"
+
+
+async def test_closing_a_pr_without_merging_refunds_its_market(monkeypatch, tmp_path):
+    with make_client(monkeypatch, FakeGitHub(), FakeSettle(YES)) as client:
+        register(client)
+        mid = await gated_market(client.app, tmp_path)
+        assert deliver(client, merged(merged=False, number=8)).json() == {"ignored": "closed without merging"}
+        assert market(client.app, mid).state == "GATED"
+        assert deliver(client, merged(merged=False)).json() == {"released": {"market_ids": [mid]}}
+        m = market(client.app, mid)
+        assert (m.state, m.resolution) == ("VOID", "refunded")
+        board = client.get("/api/leaderboard", params={"repo": REPO}).json()["traders"]
+        assert {round(t["bankroll"], 6) for t in board} == {100.0}
+
+
+async def test_a_new_push_refunds_the_old_market(monkeypatch, tmp_path):
+    with make_client(monkeypatch, FakeGitHub(), FakeSettle(YES)) as client:
+        register(client)
+        mid = await gated_market(client.app, tmp_path)
+        push = merged(merged=False, head={"sha": "d" * 40, "repo": {"full_name": REPO}}) | {
+            "action": "synchronize"
+        }
+        assert "scheduled" in deliver(client, push).json()
+        assert market(client.app, mid).resolution == "refunded"
+
+
+@pytest.mark.parametrize("value", ["-1", "soon", "nan"])
+def test_bad_poll_interval_is_a_config_error(value):
+    from prm.config import ConfigError
+
+    with pytest.raises(ConfigError):
+        RuntimeEnv.from_env({"PRM_SETTLE_POLL_S": value})

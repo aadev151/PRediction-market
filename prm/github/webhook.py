@@ -131,6 +131,26 @@ def classify_merge_event(event_name: str, payload: Any) -> MergeEvent | str:
     return MergeEvent(repo, number, head_sha, merge_sha, when.astimezone(UTC), branch)
 
 
+@dataclass(frozen=True)
+class CloseEvent:
+    repo: str
+    pr_number: int
+
+
+def classify_close_event(event_name: str, payload: Any) -> CloseEvent | str:
+    """A PR closed without merging, or a short reason it isn't one."""
+    if event_name != "pull_request" or _get(payload, "action") != "closed":
+        return "not a close"
+    if _get(payload, "pull_request", "merged") is not False:
+        return "merged"
+    repo, number = _get(payload, "repository", "full_name"), _get(payload, "pull_request", "number")
+    if not isinstance(repo, str) or not valid_repo_name(repo):
+        return "malformed payload"
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        return "malformed payload"
+    return CloseEvent(repo, number)
+
+
 def parse_pr_event(event_name: str, payload: dict) -> PREvent | None:
     """A ``pull_request`` opened/synchronize/reopened event from a non-draft, same-repo PR; else None."""
     result = classify_pr_event(event_name, payload)

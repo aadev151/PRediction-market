@@ -21,9 +21,15 @@ Source = Literal["github", "league", "demo"]
 GateState = Literal["success", "pending", "failure"]
 Severity = Literal["high", "low"]
 TraderKind = Literal["agent", "human"]
-TraderRole = Literal["diff_reader", "coverage", "security", "skeptic"]
+TraderRole = Literal[
+    "diff_reader", "coverage", "security", "skeptic", "integrator", "edge_cases", "state_data"
+]
 
+# The original four see (slices of) the diff only.
 TRADER_ROLES: tuple[TraderRole, ...] = ("diff_reader", "coverage", "security", "skeptic")
+# The deep roles also read the touched files in full (and, for the integrator, the call sites).
+DEEP_ROLES: tuple[TraderRole, ...] = ("integrator", "edge_cases", "state_data")
+ALL_ROLES: tuple[TraderRole, ...] = TRADER_ROLES + DEEP_ROLES
 
 # Client-side clamp for every agent belief (R-TRD-1).
 BELIEF_MIN = 0.02

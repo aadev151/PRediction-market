@@ -44,6 +44,13 @@ class Trader(Base):
     model: Mapped[str | None] = mapped_column(String(100))
     bankroll: Mapped[float]
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    # Evolution (PLAN §6.16). Nullable, so init_db can add them to an older database. NULL generation = 1.
+    lineage: Mapped[str | None] = mapped_column(String(100))  # the roster name this trader descends from
+    generation: Mapped[int | None]
+    variant: Mapped[str | None] = mapped_column(String(40))
+    track_record: Mapped[str | None] = mapped_column(Text)
+    parent_id: Mapped[int | None] = mapped_column(ForeignKey("traders.id"))
+    retired_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     version_id: Mapped[int] = mapped_column(default=1)
     __mapper_args__ = {"version_id_col": version_id}
 

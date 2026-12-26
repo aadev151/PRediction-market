@@ -34,7 +34,8 @@ def _unit(trader: str, diff: str) -> float:
     return int.from_bytes(digest[:8], "big") / 2**64
 
 
-def fake_belief(trader: str, bundle: PRBundle) -> BeliefResult:
+def fake_belief(trader: str, bundle: PRBundle, role: str | None = None) -> BeliefResult:
+    role = role or trader
     files = parse_diff(bundle.diff)
     ctx = bundle.target.context
     signals = compute_signals(files, ctx)
@@ -42,11 +43,11 @@ def fake_belief(trader: str, bundle: PRBundle) -> BeliefResult:
     low = sorted({s.id for s in signals if s.severity == "low"})
     u = _unit(trader, bundle.diff)
     p = QUIET_MIN + QUIET_SPAN * u
-    if trader == "skeptic":
+    if role == "skeptic":
         p -= 0.01
-    if trader == "coverage" and (high or low) and compute_stats(files, ctx).untested_source_files:
+    if role == "coverage" and (high or low) and compute_stats(files, ctx).untested_source_files:
         p -= 0.10
-    if trader == "security":
+    if role == "security":
         if high:
             p = 0.06 + 0.08 * u
         elif low:
@@ -82,4 +83,4 @@ class FakeProvider:
         bundle: PRBundle,
         escalation: EscalationContext | None = None,
     ) -> BeliefResult:
-        return fake_belief(spec.name, bundle)
+        return fake_belief(spec.name, bundle, spec.role)

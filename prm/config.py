@@ -21,11 +21,11 @@ import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
-from prm.types import TraderRole
+from prm.types import ALL_ROLES, TraderRole
 
 TARGET_CONFIG_FILENAME = ".prm.toml"
 DEFAULT_SERVER_CONFIG = "prm.server.toml"
@@ -107,7 +107,11 @@ class _Strict(BaseModel):
 class MarketParams(_Strict):
     b: float = Field(20.0, gt=0)
     initial_price: float = Field(0.5, gt=0, lt=1)
-    rounds: int = Field(3, ge=1, le=10)
+    rounds: int = Field(3, ge=1, le=20)
+    # Share of its per-market cap a trader may spend in one turn. At 1.0 whoever trades last can move the
+    # price a lot, so the same beliefs can merge or block depending on the shuffled order. Smaller turns
+    # (with more rounds) remove most of that luck. The cumulative cap is unchanged.
+    turn_fraction: float = Field(1.0, gt=0, le=1)
     start_bankroll: float = Field(100.0, gt=0)
     max_spend_fraction: float = Field(0.25, gt=0, le=1)
     max_spend_abs: float = Field(30.0, gt=0)
@@ -135,9 +139,27 @@ class TargetGateOverrides(_Strict):
     human_review: float | None = Field(None, gt=0, lt=1)
 
 
+INSTRUCTIONS_MAX = 4000
+
+
 class TraderSpec(_Strict):
-    name: TraderRole
+    """One roster entry. ``role`` picks the evidence slice and prompt; it defaults to ``name``, so several
+    traders can share a role (``security_haiku``, ``security_opus``). ``instructions`` is the operator's own
+    text. ``variant`` and ``track_record`` are set by the engine when a trader is respawned (evolution)."""
+
+    name: str = Field(pattern=r"^[a-z][a-z0-9_]{0,39}$")
+    role: TraderRole
     model: str = Field(min_length=1)
+    instructions: str = Field("", max_length=INSTRUCTIONS_MAX)
+    variant: str = Field("", pattern=r"^[a-z0-9_]{0,40}$")
+    track_record: str = Field("", max_length=1000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _role_defaults_to_name(cls, data: Any) -> Any:
+        if isinstance(data, dict) and "role" not in data and "name" in data:
+            return {**data, "role": data["name"]}
+        return data
 
 
 class LeagueParams(_Strict):
@@ -149,11 +171,15 @@ class LeagueParams(_Strict):
 
 
 class EvolutionParams(_Strict):
-    """P2 retire-and-respawn (PLAN §6.16). Off by default."""
+    """Retire-and-respawn (PLAN §6.16). A trader whose equity (bankroll + open stakes) falls below
+    ``retire_below`` at a settlement dies; a successor in the same role starts with a new prompt variant, its
+    predecessor's track record and, if ``model_ladder`` is set, the next model on the ladder. The last
+    generation dies for good, as long as enough other traders are alive."""
 
     enabled: bool = False
     retire_below: float = Field(20.0, ge=0)
     max_generations: int = Field(3, ge=1)
+    model_ladder: list[str] = Field(default_factory=list)
 
 
 def _default_roster() -> list[TraderSpec]:
@@ -194,9 +220,14 @@ class ServerConfig(_Strict):
         names = [t.name for t in self.traders]
         if len(set(names)) != len(names):
             raise ValueError(f"duplicate trader names in roster: {names}")
-        unpriced = sorted({t.model for t in self.traders} - set(self.pricing_usd_per_mtok))
+        unpriced = sorted(
+            ({t.model for t in self.traders} | set(self.evolution.model_ladder))
+            - set(self.pricing_usd_per_mtok)
+        )
         if unpriced:
             raise ValueError(f"no pricing for model(s) {unpriced}")
+        if self.evolution.enabled and self.evolution.retire_below >= self.market.start_bankroll:
+            raise ValueError("evolution.retire_below must be below market.start_bankroll")
         if self.market.min_traders > len(self.traders):
             raise ValueError("market.min_traders exceeds the number of configured traders")
         self.check_no_solo_auto_merge(self.gate)
@@ -357,12 +388,32 @@ class ContextSection(_Strict):
         return v
 
 
+class InstructionsSection(_Strict):
+    """The repo maintainers' own notes to the traders, read from the BASE branch like the rest of the file, so
+    a PR can't instruct its own reviewers. ``all`` goes to every trader; the rest are keyed by role."""
+
+    all: str = Field("", max_length=INSTRUCTIONS_MAX)
+    diff_reader: str = Field("", max_length=INSTRUCTIONS_MAX)
+    coverage: str = Field("", max_length=INSTRUCTIONS_MAX)
+    security: str = Field("", max_length=INSTRUCTIONS_MAX)
+    skeptic: str = Field("", max_length=INSTRUCTIONS_MAX)
+    integrator: str = Field("", max_length=INSTRUCTIONS_MAX)
+    edge_cases: str = Field("", max_length=INSTRUCTIONS_MAX)
+    state_data: str = Field("", max_length=INSTRUCTIONS_MAX)
+
+    def for_role(self, role: TraderRole) -> str:
+        if role not in ALL_ROLES:
+            raise ValueError(f"unknown role {role!r}")
+        return "\n".join(t.strip() for t in (self.all, getattr(self, role)) if t.strip())
+
+
 class TargetConfig(_Strict):
     target: TargetSection
     settle: SettleSection
     redteam: RedteamSection = RedteamSection()
     postmerge: PostmergeSection = PostmergeSection()
     context: ContextSection = ContextSection()
+    instructions: InstructionsSection = InstructionsSection()
     gate: TargetGateOverrides = TargetGateOverrides()
 
     def holdouts_dir(self, target_root: Path) -> Path | None:
@@ -450,6 +501,9 @@ class RuntimeEnv:
     replay_beliefs: Path | None = None
     sandbox: Literal["subprocess", "docker"] = "subprocess"
     server_config: Path = Path(DEFAULT_SERVER_CONFIG)
+    settle_poll_s: float = (
+        3600.0  # how often merged markets are checked for a revert, a fix or day N; 0 = off
+    )
 
     @property
     def database_url(self) -> str:
@@ -462,6 +516,13 @@ class RuntimeEnv:
         if sandbox not in ("subprocess", "docker"):
             raise ConfigError(f"PRM_SANDBOX must be 'subprocess' or 'docker', got {sandbox!r}")
         replay = env.get("PRM_REPLAY_BELIEFS") or None
+        poll = env.get("PRM_SETTLE_POLL_S") or "3600"
+        try:
+            settle_poll_s = float(poll)
+        except ValueError:
+            settle_poll_s = -1.0
+        if not (math.isfinite(settle_poll_s) and settle_poll_s >= 0):
+            raise ConfigError(f"PRM_SETTLE_POLL_S must be a number of seconds >= 0, got {poll!r}")
         return cls(
             db_path=env.get("PRM_DB") or "prm.db",
             database_url_override=env.get("DATABASE_URL") or None,
@@ -471,4 +532,5 @@ class RuntimeEnv:
             replay_beliefs=Path(replay) if replay else None,
             sandbox=sandbox,  # type: ignore[arg-type]
             server_config=Path(env.get("PRM_SERVER_CONFIG") or DEFAULT_SERVER_CONFIG),
+            settle_poll_s=settle_poll_s,
         )
